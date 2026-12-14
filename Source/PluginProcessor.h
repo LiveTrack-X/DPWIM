@@ -31,9 +31,12 @@ public:
         SourceMode mode = SourceMode::Off;
         std::uint32_t pid = 0;
         juce::String executable;
+        juce::String path;
         juce::String status;
         bool enabled = false;
         bool running = false;
+        bool waiting = false;
+        bool muted = false;
         double fillFrames = 0.0;
         double ratio = 1.0;
         std::uint64_t captureDiscontinuities = 0;
@@ -100,7 +103,7 @@ public:
     std::vector<dpwim::ProcessInfo> enumerateProcesses() const;
 
     void setSource(int slot, SourceMode mode, std::uint32_t pid,
-                   const juce::String& executable);
+                   const juce::String& executable, const juce::String& path = {});
     void setSourceEnabled(int slot, bool enabled);
     SourceSnapshot sourceSnapshot(int slot) const;
 
@@ -119,6 +122,7 @@ private:
         dpwim::PhaseVocoderPitchShifter pitchShifter;
         juce::AudioBuffer<float> scratch;
         dpwim::ProcessLoopbackCapture capture;
+        juce::LinearSmoothedValue<float> muteEnvelope;
         std::atomic<int> mode{static_cast<int>(SourceMode::Off)};
         std::atomic<bool> enabled{false};
         std::atomic<std::uint32_t> pid{0};
@@ -128,8 +132,11 @@ private:
         std::array<std::atomic<float>, 2> meterPeaks{};
         bool lastPitchActive = false;
         double lastRequestedFillFrames = -1.0;
+        // Never taken by the audio callback. The worker only takes identityMutex.
+        std::mutex controlMutex;
         mutable std::mutex identityMutex;
         juce::String executable;
+        juce::String path;
     };
 
     static void ingestCapturedPacket(
@@ -139,10 +146,15 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout
     createParameterLayout();
     static juce::String gainParameter(int slot);
+    static juce::String muteParameter(int slot);
+    static juce::String boostParameter(int slot);
     static juce::String offsetParameter(int slot);
+    static juce::String extraOffsetParameter(int slot);
     static juce::String transposeParameter(int slot);
     static juce::String finePitchParameter(int slot);
 
+    void configureSource(int slot, SourceMode mode, std::uint32_t pid,
+                         const juce::String& executable, const juce::String& path, bool enabled);
     void startSlot(int slot);
     void stopAllSlots() noexcept;
     void restoreSources(const juce::ValueTree&);
@@ -185,7 +197,10 @@ private:
     std::atomic<float>* dryGainParam_ = nullptr;
     std::atomic<float>* bypassParam_ = nullptr;
     std::array<std::atomic<float>*, kSourceSlots> sourceGainParams_{};
+    std::array<std::atomic<float>*, kSourceSlots> sourceMuteParams_{};
+    std::array<std::atomic<float>*, kSourceSlots> sourceBoostParams_{};
     std::array<std::atomic<float>*, kSourceSlots> sourceOffsetParams_{};
+    std::array<std::atomic<float>*, kSourceSlots> sourceExtraOffsetParams_{};
     std::array<std::atomic<float>*, kSourceSlots> sourceTransposeParams_{};
     std::array<std::atomic<float>*, kSourceSlots> sourceFinePitchParams_{};
     std::array<std::unique_ptr<SourceSlot>, kSourceSlots> slots_;

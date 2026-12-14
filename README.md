@@ -31,7 +31,7 @@ VST2/VST3 audio-effect plugin that preserves the existing microphone or plugin
 chain input and mixes in audio captured from Windows applications or the
 desktop.
 
-It provides independent gain, ON/OFF, and ±200 ms synchronization controls for
+It provides independent gain, mute, ON/OFF, and synchronization controls for
 up to four sources without requiring a virtual audio device. DPWIM is currently
 a free GPL-3.0 public preview.
 
@@ -39,47 +39,31 @@ a free GPL-3.0 public preview.
 유지하면서 Windows 애플리케이션 또는 데스크톱 오디오를 직접 합성하는
 Windows x64 VST2/VST3 플러그인입니다.
 
-최대 4개 소스의 음량, ON/OFF, ±200 ms 싱크를 각각 조절할 수 있으며 별도의
+최대 4개 소스의 음량, 음소거, ON/OFF, 싱크를 각각 조절할 수 있으며 별도의
 가상 오디오 장치 없이 사용할 수 있습니다. 현재 GPL-3.0 기반의 무료 공개
 프리뷰입니다.
 
-**[Download DPWIM v0.3.4 / DPWIM v0.3.4 다운로드](https://github.com/LiveTrack-X/DPWIM/releases/tag/v0.3.4)**
+**[Download DPWIM v0.3.5 / DPWIM v0.3.5 다운로드](https://github.com/LiveTrack-X/DPWIM/releases/tag/v0.3.5)**
 
-Status: `v0.3.4` is the latest published public preview. It is locally
-software-verified, but unsigned, not broadly DAW-matrix-tested, and not claimed
+Status: `v0.3.5` is an unsigned Windows x64 public preview. It is locally
+software-verified, but not broadly DAW-matrix-tested or claimed
 production-ready.
 
-상태: 공개된 최신 프리뷰는 `v0.3.4`입니다. 로컬 소프트웨어 검증은
+상태: `v0.3.5`는 Windows x64 공개 프리뷰입니다. 로컬 소프트웨어 검증은
 통과했지만 코드 서명과 광범위한 DAW 호환성 검증은 아직 완료되지 않았으며,
 프로덕션 준비 완료를 주장하지 않습니다.
 
-### v0.3.4 continuity fix / v0.3.4 연속성 수정
+### What's new in v0.3.5 / v0.3.5 주요 변경 사항
 
-- A WASAPI timestamp-discontinuity flag no longer discards valid application
-  audio that is already queued.
-- The flagged current packet remains usable; the event is retained as a
-  diagnostic counter.
-- Actual FIFO underrun, overwrite, explicit source changes, and audio-path
-  resets keep their existing safe re-prime behavior.
-- A deterministic 512-frame regression prevents this source-only mute from
-  returning.
+- Raise quiet apps up to **+24 dB** and adjust sync by **±500 ms**.
+- Use **M** to mute a source without stopping capture. Enabled apps reconnect
+  after restart, even with the editor closed.
 
-- WASAPI 타임스탬프 불연속 플래그가 발생해도 이미 대기 중인 정상
-  애플리케이션 오디오를 폐기하지 않습니다.
-- 플래그가 붙은 현재 패킷은 계속 사용하고 이벤트 횟수만 진단값으로
-  기록합니다.
-- 실제 FIFO underrun·overwrite, 명시적 소스 변경, 오디오 경로 재설정의
-  안전한 재프라임 동작은 그대로 유지합니다.
-- 이 소스 전용 무음 블록의 재발을 막는 512-frame 회귀 테스트를
-  추가했습니다.
+- 앱별 Gain을 **+24 dB**, Sync Offset을 **±500 ms**까지 조절할 수 있습니다.
+- **M**으로 캡처를 유지하며 음소거하세요. 플러그인 창을 닫아도 켜 둔 앱이
+  다시 실행되면 자동으로 연결합니다.
 
-[Full v0.3.4 release notes / 전체 v0.3.4 릴리즈 노트](docs/releases/v0.3.4.md)
-
-The source checkout may contain unreleased work described under `Unreleased`
-in the changelog. The download link above remains the latest published build.
-
-현재 소스 체크아웃에는 변경 이력의 `Unreleased` 항목에 적힌 미릴리즈 작업이
-포함될 수 있습니다. 위 다운로드 링크는 현재 공개된 최신 빌드를 가리킵니다.
+[Full release notes / 전체 릴리즈 노트](https://github.com/LiveTrack-X/DPWIM/releases/tag/v0.3.5)
 
 ## Signal flow
 
@@ -91,7 +75,50 @@ App/Desktop -> process loopback -> FIFO/sync -> pitch +-> mixed output
 The plugin has no runtime dependency on DirectPipe. DirectPipe can load it as a
 normal 64-bit VST2/VST3 effect.
 
-![DPWIM mixer console](docs/images/dpwim-mixer-console.png)
+![DPWIM v0.3.5 — example sources showing Mute, Waiting and OFF](https://raw.githubusercontent.com/LiveTrack-X/DPWIM/v0.3.5/docs/images/dpwim-mixer-console.png)
+
+## Source controls / 소스별 조절
+
+Each Gain dial reaches **+24 dB** and each
+Sync Offset dial reaches **±500 ms**. Type a value under the dial for precise
+adjustments. Double-click the dial to reset it to zero. Watch MAIN OUT for
+clipping when boosting quiet apps.
+
+앱별 Gain을 **+24 dB**까지, Sync Offset을
+**±500 ms**까지 조절할 수 있습니다. 노브 아래에 숫자를 직접 입력할 수
+있고 노브를 더블클릭하면 0으로 돌아갑니다. 작은 소리를 키울 때는
+MAIN OUT의 클리핑 표시를 확인하세요.
+
+Existing DAW automation keeps its original scale. The plugin writes the
+portion above +12 dB to `Boost` and the portion beyond ±200 ms to
+`Extra Offset`. Both default to zero when loading older presets.
+
+기존 DAW 자동화 범위는 그대로입니다. 플러그인은 +12 dB를 넘는 게인을
+`Boost`에, ±200 ms를 넘는 보정분을 `Extra Offset`에 기록합니다.
+이전 프리셋을 불러오면 두 값은 0으로 초기화됩니다.
+
+**Mute and automatic reconnect (v0.3.5).** Each source's **M** button fades
+its contribution out or in over 5 ms. Capture, pitch, sync and reported delay
+stay active, even while muted. **OFF** stops capture and reconnection. With
+the editor closed, enabled apps still reconnect after restart. **Waiting**
+means the saved executable path cannot be matched to exactly one running
+app. If the app moved or several copies are open, use **Refresh apps** and
+choose the desired process. Older name-only presets require a unique match;
+mute defaults to off. New presets include the selected executable path.
+Matching is by executable, not window or profile. Another instance at
+the same path can become the only match after the selected one exits.
+
+**음소거와 자동 재연결(v0.3.5).** 소스의 **M** 버튼은 5ms에 걸쳐
+소리만 끄거나 켭니다. 캡처, 피치, 싱크와 호스트에 보고하는 지연은
+유지합니다. **OFF**는 캡처와 자동 재연결을 모두 중단합니다.
+플러그인 창을 닫아도 켜 둔 앱을 다시 실행하면 자동으로 연결됩니다.
+실행 파일 경로와 일치하는 앱이 없거나 여러 개면 **Waiting** 상태로
+기다립니다. 설치 경로가 달라졌거나 같은 앱이 여러 개면 **Refresh apps**를
+누르고 원하는 프로세스를 선택하세요. 이전 프리셋은 이름이 일치하는 앱이
+하나일 때만 연결하며, 음소거는 해제 상태입니다. 새 프리셋에는 선택한
+앱의 실행 파일 경로가 포함됩니다.
+창이나 프로필이 아닌 실행 파일을 기준으로 연결하므로, 선택한 앱을 닫았을 때
+같은 경로의 다른 인스턴스가 하나만 남으면 그쪽으로 연결될 수 있습니다.
 
 ## Current controls
 
@@ -103,8 +130,9 @@ normal 64-bit VST2/VST3 effect.
 - Dry Gain: independent level for the upstream/microphone path.
 - Four source slots: one selected application or desktop capture.
 - Per-source ON/OFF: suspend capture and mixing without losing the selection.
-- Per-source Gain: independent -60 to +12 dB adjustment for every app.
-- Per-source Offset: signed -200 to +200 ms manual sync trim.
+- Per-source Mute: silence a source while keeping capture and timing active.
+- Per-source Gain: independent -60 to +24 dB adjustment in 0.1 dB steps.
+- Per-source Offset: signed -500 to +500 ms manual sync trim in 0.1 ms steps.
 - Automatic common-timeline rebase: a negative source offset delays the other
   active paths by only the amount needed to keep that source causal.
 - OUT latency indicator: shows effective output latency, added sync latency,
@@ -223,18 +251,21 @@ unsigned.
 
 ## Local verification
 
-The current Windows checkout has passed:
+Run the Windows checks with both plugin formats enabled:
 
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
-.\build\Release\dpwim-loopback-smoke.exe
+.\build\Release\dpwim-reconnect-smoke.exe
 .\build\Release\dpwim-plugin-probe.exe `
   '.\build\DPWIM_artefacts\Release\VST3\DirectPipe Windows Input Mixer.vst3' `
   '.\build\DPWIM_artefacts\Release\VST\DirectPipe Windows Input Mixer.dll'
 ```
 
-The loopback smoke test plays a tone in its own process and verifies captured
-frames and non-zero energy. The host probe scans and instantiates both formats,
+The reconnect test starts and restarts a silent helper, checks that Mute and
+latency survive reconnection, and checks ambiguous and disabled sources.
+The optional `dpwim-loopback-smoke.exe` plays an audible test tone in its own
+process and verifies captured frames and non-zero energy.
+The host probe scans and instantiates both formats,
 checks the dry impulse against reported latency, and round-trips plugin state.
 
 Manual validation in DirectPipe and representative third-party DAWs is still

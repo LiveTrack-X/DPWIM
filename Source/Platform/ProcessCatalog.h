@@ -11,12 +11,15 @@ struct ProcessInfo {
     std::wstring executable;
     std::wstring displayName;
     std::wstring path;
+    std::uint32_t parentPid = 0;
 };
 
 class ProcessCatalog {
 public:
-    static std::vector<ProcessInfo> enumerate();
-    static std::uint32_t findPidByExecutable(const std::wstring& executable);
+    static std::vector<ProcessInfo> enumerate(const std::wstring& executable = {});
+    static ProcessInfo resolve(const std::vector<ProcessInfo>& processes,
+                               const ProcessInfo& selected);
+    static bool matchesImage(void* process, const std::wstring& path);
 };
 
 } // namespace dpwim

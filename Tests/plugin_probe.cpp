@@ -7,9 +7,9 @@
 
 namespace {
 
-bool checkDefault(juce::AudioPluginInstance& instance,
-                  const juce::String& parameterName,
-                  float expectedNormalized)
+bool checkValue(juce::AudioPluginInstance& instance,
+                const juce::String& parameterName,
+                float expectedNormalized)
 {
     for (auto* parameter : instance.getParameters()) {
         if (parameter->getName(128) != parameterName)
@@ -17,7 +17,7 @@ bool checkDefault(juce::AudioPluginInstance& instance,
         const auto actual = parameter->getValue();
         if (std::abs(actual - expectedNormalized) < 0.002f)
             return true;
-        std::cerr << parameterName << " normalized default was "
+        std::cerr << parameterName << " normalized value was "
                   << actual << ", expected " << expectedNormalized
                   << '\n';
         return false;
@@ -60,30 +60,21 @@ bool probe(juce::AudioPluginFormat& format, const juce::String& path)
     }
 
     instance->setPlayConfigDetails(2, 2, 48000.0, 512);
-    bool defaultsOk = checkDefault(*instance, "Base Latency", 0.0f);
+    bool defaultsOk = checkValue(*instance, "Base Latency", 0.0f);
     defaultsOk =
-        checkDefault(*instance, "Dry Input Enabled", 1.0f)
+        checkValue(*instance, "Dry Input Enabled", 1.0f)
         && defaultsOk;
     defaultsOk =
-        checkDefault(*instance, "DPWIM Bypass", 0.0f)
+        checkValue(*instance, "DPWIM Bypass", 0.0f)
         && defaultsOk;
-    for (int slot = 0; slot < 4; ++slot)
-        defaultsOk = checkDefault(
-            *instance,
-            "Source " + juce::String(slot + 1) + " Gain",
-            60.0f / 72.0f)
-            && defaultsOk;
+    constexpr float unityGain = 60.0f / 72.0f;
     for (int slot = 0; slot < 4; ++slot) {
-        defaultsOk = checkDefault(
-            *instance,
-            "Source " + juce::String(slot + 1) + " Transpose",
-            0.5f)
-            && defaultsOk;
-        defaultsOk = checkDefault(
-            *instance,
-            "Source " + juce::String(slot + 1) + " Fine Pitch",
-            0.5f)
-            && defaultsOk;
+        const auto source = "Source " + juce::String(slot + 1) + " ";
+        defaultsOk = checkValue(*instance, source + "Gain", unityGain) && defaultsOk;
+        defaultsOk = checkValue(*instance, source + "Boost", 0.0f) && defaultsOk;
+        defaultsOk = checkValue(*instance, source + "Mute", 0.0f) && defaultsOk;
+        for (const auto* name : {"Offset", "Extra Offset", "Transpose", "Fine Pitch"})
+            defaultsOk = checkValue(*instance, source + name, 0.5f) && defaultsOk;
     }
     instance->prepareToPlay(48000.0, 512);
     juce::AudioBuffer<float> audio(2, 512);
@@ -195,16 +186,45 @@ bool probe(juce::AudioPluginFormat& format, const juce::String& path)
     bool stateRoundTrip = false;
     if (auto parameters = instance->getParameters();
         !parameters.isEmpty()) {
+        // +12 dB gain plus +12 dB boost, and both signs of 200 + 300 ms.
+        const struct RangeValue {
+            const char* name;
+            float extreme;
+            float neutral;
+        } rangeValues[] = {
+            {"Source 1 Gain", 1.0f, unityGain},
+            {"Source 1 Boost", 1.0f, 0.0f},
+            {"Source 1 Mute", 1.0f, 0.0f},
+            {"Source 1 Offset", 0.0f, 0.5f},
+            {"Source 1 Extra Offset", 0.0f, 0.5f},
+            {"Source 2 Offset", 1.0f, 0.5f},
+            {"Source 2 Extra Offset", 1.0f, 0.5f},
+        };
+        const auto setRanges = [&](bool extreme) {
+            bool ok = true;
+            for (const auto& value : rangeValues)
+                ok = setParameter(*instance, value.name,
+                                  extreme ? value.extreme : value.neutral) && ok;
+            // Flush parameter changes through the VST3 processing queue.
+            audio.clear();
+            instance->processBlock(audio, midi);
+            return ok;
+        };
         auto* parameter = parameters[0];
         parameter->setValueNotifyingHost(0.25f);
+        const bool setExtremes = setRanges(true);
         juce::MemoryBlock savedState;
         instance->getStateInformation(savedState);
         parameter->setValueNotifyingHost(0.75f);
+        const bool setNeutral = setRanges(false);
         instance->setStateInformation(
             savedState.getData(),
             static_cast<int>(savedState.getSize()));
-        stateRoundTrip =
-            std::abs(parameter->getValue() - 0.25f) < 0.01f;
+        stateRoundTrip = setExtremes && setNeutral
+            && std::abs(parameter->getValue() - 0.25f) < 0.01f;
+        for (const auto& value : rangeValues)
+            stateRoundTrip = checkValue(*instance, value.name, value.extreme)
+                && stateRoundTrip;
     }
 
     std::cout << format.getName() << ": "

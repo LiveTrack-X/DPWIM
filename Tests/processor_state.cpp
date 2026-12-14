@@ -135,6 +135,157 @@ double toneMagnitude(const std::vector<float>& audio,
         / static_cast<double>(frames);
 }
 
+void checkExtendedSourceControls()
+{
+    DPWIMAudioProcessor processor;
+    const auto checkRange = [&](const juce::String& id, float low, float high) {
+        auto* param = processor.parameters().getParameter(id);
+        check(param != nullptr && param->convertFrom0to1(0.0f) == low
+                  && param->convertFrom0to1(1.0f) == high
+                  && param->getNormalisableRange().interval == 0.1f,
+              "host control preserves its physical range and step");
+    };
+    checkRange("dryGain", -60.0f, 12.0f);
+    checkRange("targetLatency", 10.0f, 250.0f);
+    for (int index = 0; index < DPWIMAudioProcessor::kSourceSlots; ++index) {
+        const auto slot = juce::String(index);
+        checkRange("sourceGain" + slot, -60.0f, 12.0f);
+        checkRange("sourceOffset" + slot, -200.0f, 200.0f);
+        checkRange("sourceBoost" + slot, 0.0f, 12.0f);
+        checkRange("sourceOffsetExtra" + slot, -300.0f, 300.0f);
+        checkValue(processor, "sourceBoost" + slot, 0.0f);
+        checkValue(processor, "sourceOffsetExtra" + slot, 0.0f);
+    }
+
+    // Two synthetic sources, no live process. At opposite limits the
+    // later source must read a full second behind the earlier one.
+    for (int index : {0, 1})
+        processor.setSource(index, DPWIMAudioProcessor::SourceMode::Application, 0, {});
+    setPlainValue(processor, "sourceGain1", 12.0f);
+    setPlainValue(processor, "sourceBoost1", 12.0f);
+    setPlainValue(processor, "sourceOffset1", 200.0f);
+    setPlainValue(processor, "sourceOffsetExtra1", 300.0f);
+    processor.prepareToPlay(48000.0, 512);
+    check(processor.getLatencySamples() == 960,
+          "+500 ms leaves the common 20 ms delay unchanged");
+    setPlainValue(processor, "sourceOffset0", -200.0f);
+    setPlainValue(processor, "sourceOffsetExtra0", -300.0f);
+    check(processor.getLatencySamples() == 24960
+              && processor.latencySnapshot().samples == 24960,
+          "-500 ms adds 24000 samples to PDC and footer");
+
+    constexpr int lateFill = 48960;
+    constexpr int captured = lateFill + 512;
+    std::vector<float> packets(captured * 2, 0.0f);
+    constexpr int impulse = 256; // Past the capture fade-in.
+    packets[(512 + impulse) * 2] = 0.01f;
+    packets[(512 + impulse) * 2 + 1] = 0.02f;
+    DPWIMProcessorTestAccess::writeCapturedAudio(processor, 1, packets, captured, 2);
+    juce::AudioBuffer<float> output(2, 512);
+    juce::MidiBuffer midi;
+    output.clear();
+    processor.processBlock(output, midi);
+    const auto boosted = 0.01f * std::pow(10.0f, 24.0f / 20.0f);
+    check(std::abs(output.getSample(0, impulse) - boosted) < 0.00001f
+              && std::abs(output.getSample(1, impulse) - 2 * boosted) < 0.00001f,
+          "opposite offsets read the expected stereo samples at +24 dB");
+    const auto levels = processor.levelSnapshot();
+    check(std::abs(levels.sources[1][0] - boosted) < 0.00001f
+              && std::abs(levels.mainOutput[1] - 2 * boosted) < 0.00001f,
+          "source and output meters include the boost");
+    processor.setSourceEnabled(0, false);
+    check(processor.getLatencySamples() == 960,
+          "a disabled -500 ms source stops rebasing other paths");
+    processor.releaseResources();
+}
+
+void checkSourceMute()
+{
+    DPWIMAudioProcessor processor;
+    for (int slot : {0, 1})
+        processor.setSource(slot, DPWIMAudioProcessor::SourceMode::Application, 0, {});
+    setPlainValue(processor, "sourceOffset0", -25.0f);
+    setPlainValue(processor, "sourceGain0", -6.0f);
+    setPlainValue(processor, "sourceMute0", 1.0f);
+    constexpr int frames = 128;
+    processor.prepareToPlay(48000.0, frames);
+
+    // Seed the 20 ms and 45 ms buffers. Source 2 plays on both channels,
+    // while Dry plays on the left only so both paths can be checked.
+    const auto feed = [&](int slot, int count, float level) {
+        const std::vector<float> samples(count * 2, level);
+        DPWIMProcessorTestAccess::writeCapturedAudio(
+            processor, slot, samples, count, 2);
+    };
+    feed(0, 960, 0.5f);
+    feed(1, 2160, 0.125f);
+    juce::AudioBuffer<float> output(2, frames);
+    juce::MidiBuffer midi;
+    const auto render = [&](float level, int packetFrames) {
+        if (packetFrames > 0)
+            feed(0, packetFrames, level);
+        feed(1, frames, 0.125f);
+        output.clear();
+        for (int i = 0; i < frames; ++i)
+            output.setSample(0, i, 0.0625f);
+        processor.processBlock(output, midi);
+    };
+    for (int block = 0; block < 18; ++block) {
+        render(0.5f, frames);
+        check(processor.levelSnapshot().sources[0][0] == 0.0f
+                  && output.getMagnitude(1, 0, frames) <= 0.12501f,
+              "Mute active before prepare never leaks audio");
+    }
+
+    const auto checkRamp = [&](bool mute, float level) {
+        setPlainValue(processor, "sourceMute0", mute ? 1.0f : 0.0f);
+        const float peak = level * juce::Decibels::decibelsToGain(-6.0f);
+        bool aligned = true;
+        for (int block = 0; block < 2; ++block) {
+            render(level, frames);
+            for (int i = 0; i < frames; ++i) {
+                const float ramp = std::min(1.0f, (block * frames + i) / 240.0f);
+                const float mixed = 0.125f + peak * (mute ? 1.0f - ramp : ramp);
+                aligned = aligned
+                    && std::abs(output.getSample(0, i) - mixed - 0.0625f) < 0.002f
+                    && std::abs(output.getSample(1, i) - mixed) < 0.002f;
+            }
+        }
+        check(aligned, "5 ms source fade spans callbacks and preserves Dry and Source 2");
+        check(processor.sourceSnapshot(0).enabled
+                  && processor.getLatencySamples() == 2160
+                  && processor.latencySnapshot().samples == 2160,
+              "Mute preserves capture enablement, negative offset and PDC");
+    };
+    checkRamp(false, 0.5f);
+    checkRamp(true, 0.5f);
+    const auto fadingPeak = processor.levelSnapshot().sources[0][0];
+    render(-0.75f, 0);
+    check(std::abs(processor.sourceSnapshot(0).fillFrames - (960 - frames)) < 0.1,
+          "the muted source still consumes its capture FIFO");
+    render(-0.75f, 2 * frames);
+    for (int block = 0; block < 8; ++block) {
+        render(-0.75f, frames);
+        check(std::abs(output.getSample(0, 0) - 0.1875f) < 0.00001f
+                  && std::abs(output.getSample(1, 0) - 0.125f) < 0.00001f,
+              "muted source contributes nothing to the ongoing mix");
+    }
+    const auto mutedPeak = processor.levelSnapshot().sources[0][0];
+    check(mutedPeak > 0.0f && mutedPeak < fadingPeak,
+          "post-mute meter keeps its normal release");
+    checkValue(processor, "sourceGain0", -6.0f);
+    checkValue(processor, "sourceOffset0", -25.0f);
+    checkRamp(false, -0.75f); // Stale audio would have the opposite polarity.
+    processor.setSourceEnabled(1, false); // Isolate the returning source on the right.
+    setPlainValue(processor, "sourceMute0", 1.0f);
+    output.clear();
+    processor.processBlockBypassed(output, midi);
+    render(-0.75f, frames);
+    check(output.getMagnitude(1, 0, frames) == 0.0f,
+          "mute set during host bypass does not leak a fade on return");
+    processor.releaseResources();
+}
+
 void checkPitchShifter()
 {
     constexpr double sampleRate = 48000.0;
@@ -225,6 +376,7 @@ int main()
         checkValue(
             source, "sourceGain" + juce::String(slot), 0.0f);
     for (int slot = 0; slot < DPWIMAudioProcessor::kSourceSlots; ++slot) {
+        checkValue(source, "sourceMute" + juce::String(slot), 0.0f);
         checkValue(
             source, "sourceTranspose" + juce::String(slot), 0.0f);
         checkValue(
@@ -505,39 +657,43 @@ int main()
         "bounded oversized-block Dry delay matches host latency");
     oversizedBlockProcessor.releaseResources();
 
-    DPWIMAudioProcessor lowRateProcessor;
-    lowRateProcessor.setSource(
-        0, DPWIMAudioProcessor::SourceMode::Application,
-        0, {});
-    setPlainValue(lowRateProcessor, "targetLatency", 250.0f);
-    setPlainValue(lowRateProcessor, "sourceOffset0", -200.0f);
-    setPlainValue(lowRateProcessor, "sourceTranspose0", 1.0f);
-    lowRateProcessor.prepareToPlay(16000.0, 512);
-    constexpr int lowRateMaximumLatency = 8736;
-    check(
-        lowRateProcessor.getLatencySamples()
-            == lowRateMaximumLatency,
-        "low-rate maximum timeline reports the full latency");
-    int lowRateImpulseFrame = -1;
-    for (int block = 0;
-         block <= lowRateMaximumLatency / audio.getNumSamples() + 1;
-         ++block) {
-        audio.clear();
-        if (block == 0) {
-            audio.setSample(0, 0, 0.5f);
-            audio.setSample(1, 0, 0.5f);
+    // Keep the original -200 ms low-rate case alongside -500 ms.
+    for (const float extraOffset : {0.0f, -300.0f}) {
+        DPWIMAudioProcessor lowRateProcessor;
+        lowRateProcessor.setSource(
+            0, DPWIMAudioProcessor::SourceMode::Application,
+            0, {});
+        setPlainValue(lowRateProcessor, "targetLatency", 250.0f);
+        setPlainValue(lowRateProcessor, "sourceOffset0", -200.0f);
+        setPlainValue(lowRateProcessor, "sourceOffsetExtra0", extraOffset);
+        setPlainValue(lowRateProcessor, "sourceTranspose0", 1.0f);
+        lowRateProcessor.prepareToPlay(16000.0, 512);
+        const int lowRateMaximumLatency = extraOffset == 0.0f ? 8736 : 13536;
+        check(
+            lowRateProcessor.getLatencySamples()
+                == lowRateMaximumLatency,
+            "low-rate maximum timeline reports the full latency");
+        int lowRateImpulseFrame = -1;
+        for (int block = 0;
+             block <= lowRateMaximumLatency / audio.getNumSamples() + 1;
+             ++block) {
+            audio.clear();
+            if (block == 0) {
+                audio.setSample(0, 0, 0.5f);
+                audio.setSample(1, 0, 0.5f);
+            }
+            lowRateProcessor.processBlock(audio, midi);
+            for (int frame = 0; frame < audio.getNumSamples(); ++frame)
+                if (lowRateImpulseFrame < 0
+                    && std::abs(audio.getSample(0, frame)) > 0.4f)
+                    lowRateImpulseFrame =
+                        block * audio.getNumSamples() + frame;
         }
-        lowRateProcessor.processBlock(audio, midi);
-        for (int frame = 0; frame < audio.getNumSamples(); ++frame)
-            if (lowRateImpulseFrame < 0
-                && std::abs(audio.getSample(0, frame)) > 0.4f)
-                lowRateImpulseFrame =
-                    block * audio.getNumSamples() + frame;
+        check(
+            lowRateImpulseFrame == lowRateMaximumLatency,
+            "low-rate maximum dry delay matches the reported latency");
+        lowRateProcessor.releaseResources();
     }
-    check(
-        lowRateImpulseFrame == lowRateMaximumLatency,
-        "low-rate maximum dry delay matches the reported latency");
-    lowRateProcessor.releaseResources();
 
     DPWIMAudioProcessor bypassProcessor;
     setPlainValue(bypassProcessor, "dryEnabled", 0.0f);
@@ -668,6 +824,7 @@ int main()
     setPlainValue(source, "dryEnabled", 0.0f);
     setPlainValue(source, "bypass", 1.0f);
     setPlainValue(source, "sourceGain1", -6.0f);
+    setPlainValue(source, "sourceMute1", 1.0f);
     setPlainValue(source, "sourceTranspose1", 7.0f);
     setPlainValue(source, "sourceFinePitch1", -25.0f);
     const auto disabled = source.sourceSnapshot(1);
@@ -695,10 +852,18 @@ int main()
     checkValue(restored, "dryEnabled", 0.0f);
     checkValue(restored, "bypass", 1.0f);
     checkValue(restored, "sourceGain1", -6.0f);
+    checkValue(restored, "sourceMute1", 1.0f);
+    checkValue(restored, "sourceMute0", 0.0f);
     checkValue(restored, "sourceTranspose1", 7.0f);
     checkValue(restored, "sourceFinePitch1", -25.0f);
 
     auto legacyTree = source.parameters().copyState();
+    for (int i = legacyTree.getNumChildren(); --i >= 0;) {
+        const auto id = legacyTree.getChild(i).getProperty("id").toString();
+        if (id.startsWith("sourceBoost") || id.startsWith("sourceOffsetExtra")
+            || id.startsWith("sourceMute"))
+            legacyTree.removeChild(i, nullptr);
+    }
     if (const auto bypassState =
             legacyTree.getChildWithProperty("id", "bypass");
         bypassState.isValid())
@@ -709,10 +874,18 @@ int main()
             *legacyXml, legacyState);
     DPWIMAudioProcessor legacyRestored;
     setPlainValue(legacyRestored, "bypass", 1.0f);
+    setPlainValue(legacyRestored, "sourceBoost1", 12.0f);
+    setPlainValue(legacyRestored, "sourceMute1", 1.0f);
+    setPlainValue(legacyRestored, "sourceOffsetExtra1", -300.0f);
     legacyRestored.setStateInformation(
         legacyState.getData(),
         static_cast<int>(legacyState.getSize()));
     checkValue(legacyRestored, "bypass", 0.0f);
+    checkValue(legacyRestored, "sourceGain1", -6.0f);
+    checkValue(legacyRestored, "sourceOffset1", -25.0f);
+    checkValue(legacyRestored, "sourceBoost1", 0.0f);
+    checkValue(legacyRestored, "sourceMute1", 0.0f);
+    checkValue(legacyRestored, "sourceOffsetExtra1", 0.0f);
 
     restored.setSourceEnabled(1, true);
     check(restored.sourceSnapshot(1).enabled,
@@ -730,6 +903,8 @@ int main()
           "capture-stable pitch latency is included in host reporting");
     pitchTimeline.releaseResources();
 
+    checkExtendedSourceControls();
+    checkSourceMute();
     checkPitchShifter();
 
     if (failures == 0) {

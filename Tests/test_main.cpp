@@ -406,6 +406,30 @@ void testUnderrunRecoveryFadesIn()
           "FIFO underrun recovery fades fresh audio in");
 }
 
+void testApplicationIdentity()
+{
+    using dpwim::ProcessInfo;
+    using dpwim::ProcessCatalog;
+    const ProcessInfo saved{101, L"App.exe", {}, L"C:/one/App.exe"};
+    const ProcessInfo reused{101, L"app.exe", {}, L"C:/two/app.exe"};
+    const ProcessInfo restarted{103, L"APP.EXE", {}, L"C:/ONE/APP.EXE"};
+    const ProcessInfo sibling{105, L"app.exe", {}, L"C:/one/app.exe"};
+    const ProcessInfo legacy{0, L"app.exe", {}, {}};
+    check(ProcessCatalog::resolve({reused}, saved).pid == 0,
+          "a recycled PID or same name at a different path cannot take over");
+    check(ProcessCatalog::resolve({reused, restarted}, saved).pid == restarted.pid,
+          "a unique path is matched case insensitively after restart");
+    check(ProcessCatalog::resolve({restarted, sibling}, saved).pid == 0,
+          "two independent replacement roots wait for explicit selection");
+    check(ProcessCatalog::resolve({restarted, sibling}, sibling).pid == sibling.pid,
+          "the selected live PID disambiguates the same verified path");
+    check(ProcessCatalog::resolve({restarted}, legacy).pid == restarted.pid
+              && ProcessCatalog::resolve({restarted, reused}, legacy).pid == 0,
+          "name-only presets require exactly one verifiable app");
+    check(ProcessCatalog::resolve({legacy}, saved).pid == 0,
+          "a missing image cannot reconnect");
+}
+
 void testCaptureDiscontinuityFlag()
 {
     check(
@@ -434,6 +458,7 @@ int main()
     testDiscardInvalidatesHistory();
     testUnderrunRecoveryFadesIn();
     testCaptureDiscontinuityFlag();
+    testApplicationIdentity();
     if (failures == 0) {
         std::cout << "DPWIM core tests passed\n";
         return 0;

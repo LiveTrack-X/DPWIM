@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(DPWIM VERSION 0.3.4 LANGUAGES CXX)
+project(DPWIM VERSION 0.3.5 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "DPWIM currently supports Windows only.")
@@ -229,5 +229,15 @@ if(DPWIM_BUILD_TESTS)
     add_test(
         NAME dpwim-processor-state-tests
         COMMAND dpwim-processor-state-tests
+    )
+
+    # Opt-in: requires Windows process loopback and launches a silent helper.
+    add_executable(dpwim-reconnect-smoke Tests/reconnect_smoke.cpp)
+    target_include_directories(dpwim-reconnect-smoke PRIVATE
+        Source
+        "${CMAKE_CURRENT_BINARY_DIR}/DPWIM_artefacts/JuceLibraryCode"
+    )
+    target_link_libraries(dpwim-reconnect-smoke PRIVATE
+        DPWIM juce::juce_audio_utils juce::juce_recommended_config_flags
     )
 endif()

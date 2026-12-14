@@ -27,6 +27,7 @@ public:
     }
 
     void setLevels(float left, float right);
+    void clearLevels();
     void paint(juce::Graphics&) override;
 
 private:
@@ -60,8 +61,11 @@ public:
         double outputMs, double syncAdditionMs, int samples);
 
 private:
+    class ExtendedSliderAttachment;
+
     struct SourceStrip {
         juce::Label title;
+        juce::TextButton mute{"M"};
         juce::TextButton advanced{"ADV"};
         juce::Label applicationLabel;
         juce::ComboBox selector;
@@ -73,18 +77,20 @@ private:
         juce::Slider offset;
         DPWIMLevelMeter meter;
         juce::ImageComponent selectedIcon;
+        juce::String iconPath;
+        DPWIMAudioProcessor::SourceSnapshot displayedSource;
         bool active = false;
-        std::unique_ptr<
-            juce::AudioProcessorValueTreeState::SliderAttachment>
-            gainAttachment;
-        std::unique_ptr<
-            juce::AudioProcessorValueTreeState::SliderAttachment>
-            offsetAttachment;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
+            muteAttachment;
+        std::unique_ptr<ExtendedSliderAttachment> gainAttachment;
+        std::unique_ptr<ExtendedSliderAttachment> offsetAttachment;
     };
 
     void timerCallback() override;
     void refreshControlStateNow();
     void refreshProcesses();
+    void refreshSelection(SourceStrip&,
+                          const DPWIMAudioProcessor::SourceSnapshot&);
     void applySelection(int row);
     void showAdvanced(int row);
     void showAvailableUpdate(
@@ -131,6 +137,7 @@ private:
         juce::AudioProcessorValueTreeState::SliderAttachment>
         dryAttachment_;
     std::array<SourceStrip, DPWIMAudioProcessor::kSourceSlots> rows_;
+    juce::TooltipWindow tooltipWindow_{this, 550};
     std::vector<dpwim::ProcessInfo> processes_;
     std::unique_ptr<juce::Component> testingAdvancedPanel_;
     dpwim::UpdateChecker updateChecker_;

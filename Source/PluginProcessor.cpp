@@ -9,7 +9,9 @@
 namespace {
 
 constexpr float kMaximumBaseLatencyMs = 250.0f;
-constexpr float kMaximumNegativeOffsetMs = 200.0f;
+constexpr float kLegacyOffsetMs = 200.0f;
+constexpr float kExtraOffsetMs = 300.0f;
+constexpr float kMaximumNegativeOffsetMs = kLegacyOffsetMs + kExtraOffsetMs;
 constexpr double kMinimumCaptureJitterLatencyMs = 20.0;
 constexpr int kMinimumHostBlockSafetyFrames = 512;
 constexpr int kRealtimeBlockReserveFrames = 8192;
@@ -38,8 +40,14 @@ DPWIMAudioProcessor::DPWIMAudioProcessor()
             std::make_unique<SourceSlot>();
         sourceGainParams_[static_cast<std::size_t>(index)] =
             apvts_.getRawParameterValue(gainParameter(index));
+        sourceMuteParams_[static_cast<std::size_t>(index)] =
+            apvts_.getRawParameterValue(muteParameter(index));
+        sourceBoostParams_[static_cast<std::size_t>(index)] =
+            apvts_.getRawParameterValue(boostParameter(index));
         sourceOffsetParams_[static_cast<std::size_t>(index)] =
             apvts_.getRawParameterValue(offsetParameter(index));
+        sourceExtraOffsetParams_[static_cast<std::size_t>(index)] =
+            apvts_.getRawParameterValue(extraOffsetParameter(index));
         sourceTransposeParams_[static_cast<std::size_t>(index)] =
             apvts_.getRawParameterValue(transposeParameter(index));
         sourceFinePitchParams_[static_cast<std::size_t>(index)] =
@@ -49,6 +57,7 @@ DPWIMAudioProcessor::DPWIMAudioProcessor()
     apvts_.addParameterListener("bypass", this);
     for (int index = 0; index < kSourceSlots; ++index) {
         apvts_.addParameterListener(offsetParameter(index), this);
+        apvts_.addParameterListener(extraOffsetParameter(index), this);
         apvts_.addParameterListener(transposeParameter(index), this);
         apvts_.addParameterListener(finePitchParameter(index), this);
     }
@@ -62,6 +71,7 @@ DPWIMAudioProcessor::~DPWIMAudioProcessor()
     apvts_.removeParameterListener("bypass", this);
     for (int index = 0; index < kSourceSlots; ++index) {
         apvts_.removeParameterListener(offsetParameter(index), this);
+        apvts_.removeParameterListener(extraOffsetParameter(index), this);
         apvts_.removeParameterListener(transposeParameter(index), this);
         apvts_.removeParameterListener(finePitchParameter(index), this);
     }
@@ -74,9 +84,24 @@ juce::String DPWIMAudioProcessor::gainParameter(int slot)
     return "sourceGain" + juce::String(slot);
 }
 
+juce::String DPWIMAudioProcessor::muteParameter(int slot)
+{
+    return "sourceMute" + juce::String(slot);
+}
+
+juce::String DPWIMAudioProcessor::boostParameter(int slot)
+{
+    return "sourceBoost" + juce::String(slot);
+}
+
 juce::String DPWIMAudioProcessor::offsetParameter(int slot)
 {
     return "sourceOffset" + juce::String(slot);
+}
+
+juce::String DPWIMAudioProcessor::extraOffsetParameter(int slot)
+{
+    return "sourceOffsetExtra" + juce::String(slot);
 }
 
 juce::String DPWIMAudioProcessor::transposeParameter(int slot)
@@ -115,7 +140,8 @@ DPWIMAudioProcessor::createParameterLayout()
         parameters.push_back(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{offsetParameter(slot), 1},
             "Source " + juce::String(slot + 1) + " Offset",
-            juce::NormalisableRange<float>(-200.0f, 200.0f, 0.1f), 0.0f,
+            juce::NormalisableRange<float>(
+                -kLegacyOffsetMs, kLegacyOffsetMs, 0.1f), 0.0f,
             juce::AudioParameterFloatAttributes().withLabel("ms")));
     }
     for (int slot = 0; slot < kSourceSlots; ++slot) {
@@ -134,6 +160,23 @@ DPWIMAudioProcessor::createParameterLayout()
     }
     parameters.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID{"bypass", 1}, "DPWIM Bypass", false));
+    // Append trims to preserve existing VST2 indices and normalised automation.
+    for (int slot = 0; slot < kSourceSlots; ++slot) {
+        const auto prefix = "Source " + juce::String(slot + 1);
+        parameters.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{boostParameter(slot), 1}, prefix + " Boost",
+            juce::NormalisableRange<float>(0.0f, 12.0f, 0.1f), 0.0f,
+            juce::AudioParameterFloatAttributes().withLabel("dB")));
+        parameters.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{extraOffsetParameter(slot), 1}, prefix + " Extra Offset",
+            juce::NormalisableRange<float>(
+                -kExtraOffsetMs, kExtraOffsetMs, 0.1f), 0.0f,
+            juce::AudioParameterFloatAttributes().withLabel("ms")));
+    }
+    for (int slot = 0; slot < kSourceSlots; ++slot)
+        parameters.push_back(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{muteParameter(slot), 1},
+            "Source " + juce::String(slot + 1) + " Mute", false));
     return {parameters.begin(), parameters.end()};
 }
 
@@ -151,6 +194,7 @@ bool DPWIMAudioProcessor::isBusesLayoutSupported(
 void DPWIMAudioProcessor::prepareToPlay(double sampleRate,
                                         int samplesPerBlock)
 {
+    prepared_.store(false, std::memory_order_release);
     stopAllSlots();
     sampleRate_.store(sampleRate, std::memory_order_release);
     const auto preparedBlockFrames = std::max(samplesPerBlock, 1);
@@ -196,7 +240,12 @@ void DPWIMAudioProcessor::prepareToPlay(double sampleRate,
         + dpwim::PhaseVocoderPitchShifter::kLatencySamples;
     dryDelay_.prepare(
         getTotalNumOutputChannels(), maximumTimelineDelaySamples);
-    for (auto& slot : slots_) {
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        auto& slot = slots_[i];
+        std::lock_guard<std::mutex> control(slot->controlMutex);
+        slot->muteEnvelope.reset(safeSampleRate, 0.005);
+        slot->muteEnvelope.setCurrentAndTargetValue(
+            sourceMuteParams_[i]->load(std::memory_order_relaxed) >= 0.5f ? 0.0f : 1.0f);
         slot->ring.configure(
             static_cast<std::size_t>(std::ceil(sampleRate * 5.0)), 2);
         slot->pitchShifter.prepare(sampleRate);
@@ -216,8 +265,10 @@ void DPWIMAudioProcessor::prepareToPlay(double sampleRate,
     lastAudioBlockTick_ = 0;
     prepared_.store(true, std::memory_order_release);
     updateLatencyReport();
-    for (int slot = 0; slot < kSourceSlots; ++slot)
+    for (int slot = 0; slot < kSourceSlots; ++slot) {
+        std::lock_guard<std::mutex> lock(slots_[static_cast<std::size_t>(slot)]->controlMutex);
         startSlot(slot);
+    }
 }
 
 void DPWIMAudioProcessor::releaseResources()
@@ -306,9 +357,14 @@ void DPWIMAudioProcessor::processAudioBlock(
                     static_cast<std::size_t>(meterChannel)],
                 magnitude, release);
         }
-        for (auto& slot : slots_)
-            for (auto& meter : slot->meterPeaks)
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            // Bypass already silences every source. A mute set here must
+            // not start fading from an old audible value when we return.
+            slots_[i]->muteEnvelope.setCurrentAndTargetValue(
+                sourceMuteParams_[i]->load(std::memory_order_relaxed) >= 0.5f ? 0.0f : 1.0f);
+            for (auto& meter : slots_[i]->meterPeaks)
                 updateMeterPeak(meter, 0.0f, release);
+        }
         return;
     }
 
@@ -339,14 +395,19 @@ void DPWIMAudioProcessor::processAudioBlock(
 
     for (int index = 0; index < kSourceSlots; ++index) {
         auto& slot = *slots_[static_cast<std::size_t>(index)];
+        auto& envelope = slot.muteEnvelope;
+        const auto target = sourceMuteParams_[static_cast<std::size_t>(index)]->load(
+            std::memory_order_relaxed) >= 0.5f ? 0.0f : 1.0f;
         if (!slot.enabled.load(std::memory_order_acquire)
             || slot.mode.load(std::memory_order_acquire)
                 == static_cast<int>(SourceMode::Off)) {
+            envelope.setCurrentAndTargetValue(target);
             for (auto& meter : slot.meterPeaks)
                 updateMeterPeak(meter, 0.0f, release);
             continue;
         }
         if (!sourceBlockSafetyReady) {
+            envelope.setCurrentAndTargetValue(target);
             slot.ring.reprime();
             slot.pitchShifter.reset();
             slot.lastRequestedFillFrames = -1.0;
@@ -357,9 +418,10 @@ void DPWIMAudioProcessor::processAudioBlock(
             continue;
         }
 
+        const auto slotIndex = static_cast<std::size_t>(index);
         const float gainDb =
-            sourceGainParams_[static_cast<std::size_t>(index)]
-                ->load(std::memory_order_relaxed);
+            sourceGainParams_[slotIndex]->load(std::memory_order_relaxed)
+            + sourceBoostParams_[slotIndex]->load(std::memory_order_relaxed);
         const auto semitones =
             sourceTransposeParams_[static_cast<std::size_t>(index)]
                 ->load(std::memory_order_relaxed)
@@ -382,6 +444,7 @@ void DPWIMAudioProcessor::processAudioBlock(
         slot.lastRequestedFillFrames = requestedFill;
         auto& scratch = slot.scratch;
         if (scratch.getNumSamples() < frames) {
+            envelope.setCurrentAndTargetValue(target);
             slot.ring.reprime();
             slot.pitchShifter.reset();
             slot.lastRequestedFillFrames = -1.0;
@@ -411,6 +474,7 @@ void DPWIMAudioProcessor::processAudioBlock(
         slot.ratio.store(result.ratio, std::memory_order_relaxed);
         if (result.renderedFrames
             != static_cast<std::uint32_t>(frames)) {
+            envelope.setCurrentAndTargetValue(target);
             scratch.clear(0, frames);
             for (auto& meter : slot.meterPeaks)
                 updateMeterPeak(meter, 0.0f, release);
@@ -421,6 +485,26 @@ void DPWIMAudioProcessor::processAudioBlock(
                 std::pow(2.0, static_cast<double>(semitones) / 12.0);
             slot.pitchShifter.process(
                 sourceOutputs.data(), channels, frames, ratio);
+        }
+        // Mute is post-FIFO and post-pitch: both keep advancing while silent.
+        if (result.discontinuity)
+            envelope.setCurrentAndTargetValue(target);
+        else
+            envelope.setTargetValue(target);
+        if (envelope.isSmoothing()) {
+            auto* left = scratch.getWritePointer(0);
+            auto* right = channels > 1 ? scratch.getWritePointer(1) : nullptr;
+            for (int frame = 0; frame < frames; ++frame) {
+                const auto scale = envelope.getCurrentValue();
+                left[frame] *= scale;
+                if (right != nullptr)
+                    right[frame] *= scale;
+                envelope.getNextValue();
+            }
+        } else if (target == 0.0f) {
+            for (auto& meter : slot.meterPeaks)
+                updateMeterPeak(meter, 0.0f, release);
+            continue;
         }
         const auto sourceGain = dbToGain(gainDb);
         for (int meterChannel = 0; meterChannel < 2; ++meterChannel) {
@@ -618,8 +702,8 @@ DPWIMAudioProcessor::currentTimeline(
             mode != SourceMode::Off
             && slot.enabled.load(std::memory_order_acquire);
         sources[slotIndex].offsetMs =
-            sourceOffsetParams_[slotIndex]->load(
-                std::memory_order_relaxed);
+            sourceOffsetParams_[slotIndex]->load(std::memory_order_relaxed)
+            + sourceExtraOffsetParams_[slotIndex]->load(std::memory_order_relaxed);
         const auto semitones =
             sourceTransposeParams_[slotIndex]->load(
                 std::memory_order_relaxed)
@@ -703,23 +787,33 @@ DPWIMAudioProcessor::enumerateProcesses() const
 
 void DPWIMAudioProcessor::setSource(int slotIndex, SourceMode mode,
                                     std::uint32_t pid,
-                                    const juce::String& executable)
+                                    const juce::String& executable, const juce::String& path)
+{
+    configureSource(slotIndex, mode, pid, executable, path, true);
+}
+
+void DPWIMAudioProcessor::configureSource(int slotIndex, SourceMode mode,
+                                          std::uint32_t pid, const juce::String& executable,
+                                          const juce::String& path, bool enabled)
 {
     if (!juce::isPositiveAndBelow(slotIndex, kSourceSlots))
         return;
     auto& slot = *slots_[static_cast<std::size_t>(slotIndex)];
-    slot.capture.stop();
-    slot.ring.discard();
     {
-        std::lock_guard<std::mutex> lock(slot.identityMutex);
-        slot.executable = executable;
+        std::lock_guard<std::mutex> control(slot.controlMutex);
+        slot.capture.stop();
+        slot.ring.discard();
+        {
+            std::lock_guard<std::mutex> lock(slot.identityMutex);
+            slot.executable = executable;
+            slot.path = path;
+            slot.pid.store(pid, std::memory_order_release);
+            slot.mode.store(static_cast<int>(mode), std::memory_order_release);
+            slot.enabled.store(enabled && mode != SourceMode::Off, std::memory_order_release);
+        }
+        startSlot(slotIndex);
     }
-    slot.pid.store(pid, std::memory_order_release);
-    slot.mode.store(static_cast<int>(mode), std::memory_order_release);
-    slot.enabled.store(
-        mode != SourceMode::Off, std::memory_order_release);
     requestLatencyReportUpdate();
-    startSlot(slotIndex);
 }
 
 void DPWIMAudioProcessor::setSourceEnabled(int slotIndex, bool enabled)
@@ -727,22 +821,22 @@ void DPWIMAudioProcessor::setSourceEnabled(int slotIndex, bool enabled)
     if (!juce::isPositiveAndBelow(slotIndex, kSourceSlots))
         return;
     auto& slot = *slots_[static_cast<std::size_t>(slotIndex)];
-    const auto mode = static_cast<SourceMode>(
-        slot.mode.load(std::memory_order_acquire));
-    const bool shouldEnable = enabled && mode != SourceMode::Off;
-    const bool wasEnabled =
-        slot.enabled.exchange(shouldEnable, std::memory_order_acq_rel);
-    if (wasEnabled == shouldEnable)
-        return;
-    requestLatencyReportUpdate();
-    if (!shouldEnable) {
-        slot.capture.stop();
-        slot.ring.discard();
-        slot.fillFrames.store(0.0, std::memory_order_relaxed);
-        slot.ratio.store(1.0, std::memory_order_relaxed);
-        return;
+    {
+        std::lock_guard<std::mutex> control(slot.controlMutex);
+        const auto mode = static_cast<SourceMode>(slot.mode.load(std::memory_order_acquire));
+        const bool shouldEnable = enabled && mode != SourceMode::Off;
+        if (slot.enabled.exchange(shouldEnable, std::memory_order_acq_rel) == shouldEnable)
+            return;
+        if (shouldEnable) {
+            startSlot(slotIndex);
+        } else {
+            slot.capture.stop();
+            slot.ring.discard();
+            slot.fillFrames.store(0.0, std::memory_order_relaxed);
+            slot.ratio.store(1.0, std::memory_order_relaxed);
+        }
     }
-    startSlot(slotIndex);
+    requestLatencyReportUpdate();
 }
 
 void DPWIMAudioProcessor::ingestCapturedPacket(
@@ -774,43 +868,50 @@ void DPWIMAudioProcessor::startSlot(int slotIndex)
     if (mode == SourceMode::Off)
         return;
 
-    std::uint32_t pid = slot.pid.load(std::memory_order_acquire);
-    if (mode == SourceMode::Desktop) {
-        pid = GetCurrentProcessId();
-    } else if (pid == 0) {
-        juce::String executable;
-        {
-            std::lock_guard<std::mutex> lock(slot.identityMutex);
-            executable = slot.executable;
-        }
-        pid = dpwim::ProcessCatalog::findPidByExecutable(
-            executable.toWideCharPointer());
-        slot.pid.store(pid, std::memory_order_release);
-    }
-
-    if (pid == 0)
-        return;
-
     slot.captureDiscontinuities.store(
         0, std::memory_order_relaxed);
     const auto rate = static_cast<std::uint32_t>(
         std::llround(sampleRate_.load(std::memory_order_acquire)));
     auto* const slotPointer = &slot;
-    slot.capture.start(
-        pid, mode == SourceMode::Application, rate,
+    auto ingest =
         [slotPointer](const float* data, std::uint32_t frames,
                       std::uint32_t channels, bool silent,
                       bool discontinuity) {
             ingestCapturedPacket(
                 *slotPointer, data, frames, channels,
                 silent, discontinuity);
+        };
+    if (mode == SourceMode::Desktop) {
+        slot.capture.start(GetCurrentProcessId(), false, rate, ingest);
+        return;
+    }
+    dpwim::ProcessInfo target;
+    {
+        std::lock_guard<std::mutex> lock(slot.identityMutex);
+        target.pid = slot.pid.load(std::memory_order_acquire);
+        target.executable = slot.executable.toWideCharPointer();
+        target.path = slot.path.toWideCharPointer();
+    }
+    slot.capture.startApplication(std::move(target), rate, ingest,
+        [slotPointer](const dpwim::ProcessInfo& current) {
+            // Only the capture writer changes generations, between streams.
+            // The audio consumer adopts the new FIFO and resets pitch history.
+            std::lock_guard<std::mutex> lock(slotPointer->identityMutex);
+            if (slotPointer->pid.load(std::memory_order_relaxed) != current.pid
+                || current.pid != 0)
+                slotPointer->ring.discard();
+            if (!current.path.empty())
+                slotPointer->path = juce::String(current.path.c_str());
+            slotPointer->pid.store(current.pid, std::memory_order_release);
         });
 }
 
 void DPWIMAudioProcessor::stopAllSlots() noexcept
 {
-    for (auto& slot : slots_)
+    for (auto& slot : slots_) {
+        std::lock_guard<std::mutex> control(slot->controlMutex);
         slot->capture.stop();
+    }
 }
 
 DPWIMAudioProcessor::SourceSnapshot
@@ -820,15 +921,18 @@ DPWIMAudioProcessor::sourceSnapshot(int slotIndex) const
     if (!juce::isPositiveAndBelow(slotIndex, kSourceSlots))
         return snapshot;
     const auto& slot = *slots_[static_cast<std::size_t>(slotIndex)];
-    snapshot.mode =
-        static_cast<SourceMode>(slot.mode.load(std::memory_order_acquire));
-    snapshot.enabled =
-        slot.enabled.load(std::memory_order_acquire);
-    snapshot.pid = slot.pid.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lock(slot.identityMutex);
+        snapshot.mode = static_cast<SourceMode>(slot.mode.load(std::memory_order_acquire));
+        snapshot.enabled = slot.enabled.load(std::memory_order_acquire);
+        snapshot.pid = slot.pid.load(std::memory_order_acquire);
         snapshot.executable = slot.executable;
+        snapshot.path = slot.path;
     }
+    snapshot.muted = sourceMuteParams_[static_cast<std::size_t>(slotIndex)]->load(
+        std::memory_order_relaxed) >= 0.5f;
+    snapshot.waiting = snapshot.enabled && snapshot.mode == SourceMode::Application
+        && snapshot.pid == 0 && prepared_.load(std::memory_order_acquire);
     snapshot.status = slot.capture.status();
     snapshot.running = slot.capture.isRunning();
     snapshot.fillFrames = slot.fillFrames.load(std::memory_order_relaxed);
@@ -841,7 +945,7 @@ DPWIMAudioProcessor::sourceSnapshot(int slotIndex) const
 juce::ValueTree DPWIMAudioProcessor::createSourceState() const
 {
     juce::ValueTree sources("SOURCES");
-    sources.setProperty("schemaVersion", 2, nullptr);
+    sources.setProperty("schemaVersion", 3, nullptr);
     for (int index = 0; index < kSourceSlots; ++index) {
         const auto snapshot = sourceSnapshot(index);
         juce::ValueTree child("SOURCE");
@@ -850,6 +954,7 @@ juce::ValueTree DPWIMAudioProcessor::createSourceState() const
         child.setProperty("enabled", snapshot.enabled, nullptr);
         child.setProperty("pid", static_cast<juce::int64>(snapshot.pid), nullptr);
         child.setProperty("executable", snapshot.executable, nullptr);
+        child.setProperty("path", snapshot.path, nullptr);
         sources.addChild(child, -1, nullptr);
     }
     return sources;
@@ -864,21 +969,16 @@ void DPWIMAudioProcessor::restoreSources(const juce::ValueTree& sources)
             continue;
         const auto mode = static_cast<SourceMode>(
             static_cast<int>(child.getProperty("mode", 0)));
-        auto pid = static_cast<std::uint32_t>(
-            static_cast<juce::int64>(child.getProperty("pid", 0)));
+        if (mode != SourceMode::Off && mode != SourceMode::Desktop && mode != SourceMode::Application)
+            continue;
         const juce::String executable =
             child.getProperty("executable").toString();
         const bool enabled = child.hasProperty("enabled")
             ? static_cast<bool>(child.getProperty("enabled"))
             : mode != SourceMode::Off;
-        if (mode == SourceMode::Application && executable.isNotEmpty()) {
-            const auto livePid = dpwim::ProcessCatalog::findPidByExecutable(
-                executable.toWideCharPointer());
-            if (livePid != 0)
-                pid = livePid;
-        }
-        setSource(slotIndex, mode, pid, executable);
-        setSourceEnabled(slotIndex, enabled);
+        // Saved PIDs are not identities. Never start an OFF slot during restore.
+        configureSource(slotIndex, mode, 0, executable,
+                        child.getProperty("path").toString(), enabled);
     }
 }
 
@@ -898,11 +998,20 @@ void DPWIMAudioProcessor::setStateInformation(const void* data, int size)
     auto state = juce::ValueTree::fromXml(*xml);
     if (!state.isValid() || state.getType() != apvts_.state.getType())
         return;
-    if (!state.getChildWithProperty("id", "bypass").isValid()) {
-        juce::ValueTree bypassState("PARAM");
-        bypassState.setProperty("id", "bypass", nullptr);
-        bypassState.setProperty("value", 0.0f, nullptr);
-        state.addChild(bypassState, -1, nullptr);
+    // Old presets must clear any extensions left by the preceding preset.
+    const auto ensureZeroDefault = [&state](const juce::String& id) {
+        if (state.getChildWithProperty("id", id).isValid())
+            return;
+        juce::ValueTree parameter("PARAM");
+        parameter.setProperty("id", id, nullptr);
+        parameter.setProperty("value", 0.0f, nullptr);
+        state.addChild(parameter, -1, nullptr);
+    };
+    ensureZeroDefault("bypass");
+    for (int slot = 0; slot < kSourceSlots; ++slot) {
+        ensureZeroDefault(boostParameter(slot));
+        ensureZeroDefault(extraOffsetParameter(slot));
+        ensureZeroDefault(muteParameter(slot));
     }
 
     auto sources = state.getChildWithName("SOURCES").createCopy();

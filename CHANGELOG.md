@@ -4,6 +4,31 @@ All notable changes to DPWIM are documented here.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-14
+
+### Added
+
+- Automatic reconnection after an application restart, including while the
+  editor is closed. A missing or ambiguous app stays in Waiting. Saved PIDs
+  are never used to select a process on restore.
+- Per-source Mute buttons and automation. A 5 ms fade silences only the
+  selected contribution without stopping capture or changing latency.
+  OFF still stops capture and prevents reconnection.
+
+### Changed
+
+- Extended the four source Gain dials to +24 dB and Sync Offset dials to
+  ±500 ms. Dry Gain, Base Latency and all defaults are unchanged.
+- Kept the original automation ranges and appended per-source Boost and
+  Extra Offset parameters. Older presets load with both extensions at zero.
+- Increased Dry delay capacity for large negative offsets with pitch enabled.
+
+### Fixed
+
+- A disabled source stays off during preset recall. Restoring an application
+  no longer risks selecting an unrelated program that reused its process ID.
+- A source muted during host bypass stays silent when processing resumes.
+
 ## [0.3.4] - 2026-07-31
 
 ### Fixed

@@ -209,10 +209,10 @@ public:
     {
         auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
         const bool toggled = button.getToggleState();
-        const auto activeColour =
+        const auto activeColour = juce::Colour(
             button.getComponentID() == "globalBypass"
-            ? juce::Colour(updateAccent)
-            : juce::Colour(accent);
+                    || button.getComponentID().startsWith("sourceMute")
+                ? updateAccent : accent);
         const auto fill = toggled
             ? activeColour.withAlpha(down ? 0.26f : 0.16f)
             : down ? juce::Colour(raised) : juce::Colour(control);
@@ -225,9 +225,13 @@ public:
         graphics.drawRoundedRectangle(bounds, 5.0f, 1.0f);
     }
 
-    juce::Font getTextButtonFont(juce::TextButton&,
+    juce::Font getTextButtonFont(juce::TextButton& button,
                                  int) override
     {
+        if (button.getComponentID().startsWith("sourceMute"))
+            return juce::Font(14.0f, juce::Font::bold);
+        if (button.getComponentID().startsWith("sourceAdvanced"))
+            return juce::Font(13.0f);
         return juce::Font(15.0f);
     }
 };
@@ -359,6 +363,100 @@ private:
 };
 
 } // namespace
+
+// Keep the original host automation scale. The dial writes only the amount
+// beyond that range to the new parameter and displays the sum of both.
+class DPWIMAudioProcessorEditor::ExtendedSliderAttachment final
+    : private juce::Slider::Listener {
+public:
+    ExtendedSliderAttachment(juce::Slider& slider,
+                             juce::RangedAudioParameter& base,
+                             juce::RangedAudioParameter& extra)
+        : slider_(slider), base_(base), extra_(extra),
+          baseAttachment_(base, [this](float) { refresh(); }),
+          extraAttachment_(extra, [this](float) { refresh(); })
+    {
+        const auto& range = base_.getNormalisableRange();
+        const auto& extension = extra_.getNormalisableRange();
+        slider_.setRange(range.start + extension.start,
+                         range.end + extension.end, 0.1);
+        refresh();
+        slider_.addListener(this);
+    }
+
+    ~ExtendedSliderAttachment() override
+    {
+        slider_.removeListener(this);
+        if (dragging_)
+            sliderDragEnded(&slider_);
+    }
+
+private:
+    static float read(const juce::RangedAudioParameter& param)
+    {
+        return param.convertFrom0to1(param.getValue());
+    }
+
+    void refresh()
+    {
+        if (!writing_)
+            slider_.setValue(read(base_) + read(extra_), juce::dontSendNotification);
+    }
+
+    void sliderValueChanged(juce::Slider*) override
+    {
+        const juce::ScopedValueSetter<bool> guard(writing_, true);
+        const auto total = static_cast<float>(slider_.getValue());
+        const auto& range = base_.getNormalisableRange();
+        const auto primary = juce::jlimit(range.start, range.end, total);
+        const auto extension = total - primary;
+        const auto write = [this](juce::ParameterAttachment& param, float value) {
+            if (dragging_)
+                param.setValueAsPartOfGesture(value);
+            else
+                param.setValueAsCompleteGesture(value);
+        };
+        // Apply a decreasing trim first to avoid a temporary gain overshoot.
+        if (extension < read(extra_)) {
+            write(extraAttachment_, extension);
+            write(baseAttachment_, primary);
+        } else {
+            write(baseAttachment_, primary);
+            write(extraAttachment_, extension);
+        }
+    }
+
+    void sliderDragStarted(juce::Slider*) override
+    {
+        dragging_ = true;
+        baseAttachment_.beginGesture();
+        extraAttachment_.beginGesture();
+    }
+
+    void sliderDragEnded(juce::Slider*) override
+    {
+        extraAttachment_.endGesture();
+        baseAttachment_.endGesture();
+        dragging_ = false;
+    }
+
+    juce::Slider& slider_;
+    juce::RangedAudioParameter& base_;
+    juce::RangedAudioParameter& extra_;
+    juce::ParameterAttachment baseAttachment_;
+    juce::ParameterAttachment extraAttachment_;
+    bool writing_ = false;
+    bool dragging_ = false;
+};
+
+void DPWIMLevelMeter::clearLevels()
+{
+    levelsDb_.fill(-60.0f);
+    heldDb_.fill(-60.0f);
+    holdTicks_.fill(0);
+    clipTicks_.fill(0);
+    repaint();
+}
 
 void DPWIMLevelMeter::setLevels(float left, float right)
 {
@@ -696,15 +794,34 @@ DPWIMAudioProcessorEditor::DPWIMAudioProcessorEditor(
 
     for (int index = 0; index < static_cast<int>(rows_.size()); ++index) {
         auto& row = rows_[static_cast<std::size_t>(index)];
+        const auto slot = juce::String(index);
         configureLabel(
             row.title, "Source " + juce::String(index + 1),
             19.0f, juce::Font::bold,
-            juce::Justification::centred);
+            juce::Justification::centredLeft);
+        row.title.setBorderSize({});
+        row.title.setMinimumHorizontalScale(0.78f);
+        row.title.setComponentID("sourceTitle" + slot);
+        row.advanced.setComponentID("sourceAdvanced" + slot);
+        row.mute.setComponentID("sourceMute" + slot);
+        row.mute.setTitle("Mute Source " + juce::String(index + 1));
+        row.mute.setClickingTogglesState(true);
+        row.mute.setTooltip(
+            "Mute this source in the mix. Capture stays live and latency stays unchanged.");
+        row.mute.setColour(
+            juce::TextButton::textColourOnId, juce::Colour(updateAccent));
+        row.mute.onStateChange = [&row] {
+            if (row.mute.getToggleState())
+                row.meter.clearLevels();
+        };
+        row.selector.setComponentID("sourceSelector" + slot);
         configureLabel(row.applicationLabel, "Application", 14.0f,
                        juce::Font::plain,
                        juce::Justification::centred);
         configureLabel(row.status, "Off", 14.0f, juce::Font::plain,
                        juce::Justification::centredLeft);
+        row.status.setComponentID("sourceStatus" + slot);
+        row.status.setInterceptsMouseClicks(true, false);
         row.status.setBorderSize({0, 14, 0, 0});
         row.status.setMinimumHorizontalScale(0.72f);
         configureLabel(row.gainLabel, "Gain (dB)", 14.0f,
@@ -721,10 +838,17 @@ DPWIMAudioProcessorEditor::DPWIMAudioProcessorEditor(
 
         configureRotary(row.gain, " dB", 104);
         configureRotary(row.offset, " ms", 104);
+        row.gain.setComponentID("sourceGain" + juce::String(index));
+        row.gain.setTooltip(
+            "Adjust this source from -60 to +24 dB. Watch MAIN OUT for clipping.");
+        // Preserve the previous dB and ms per pixel over the wider ranges.
+        row.gain.setMouseDragSensitivity(210);
+        row.offset.setMouseDragSensitivity(450);
         row.offset.setComponentID(
             "sourceSyncOffset" + juce::String(index));
         row.offset.setTooltip(syncOffsetTooltip);
         addAndMakeVisible(row.title);
+        addAndMakeVisible(row.mute);
         addAndMakeVisible(row.advanced);
         addAndMakeVisible(row.applicationLabel);
         addAndMakeVisible(row.selector);
@@ -740,12 +864,15 @@ DPWIMAudioProcessorEditor::DPWIMAudioProcessorEditor(
         row.meter.setTooltip(
             "Source post-gain stereo peak level in dBFS.");
         addAndMakeVisible(row.meter);
-        row.gainAttachment = std::make_unique<
-            juce::AudioProcessorValueTreeState::SliderAttachment>(
-            state, "sourceGain" + juce::String(index), row.gain);
-        row.offsetAttachment = std::make_unique<
-            juce::AudioProcessorValueTreeState::SliderAttachment>(
-            state, "sourceOffset" + juce::String(index), row.offset);
+        row.muteAttachment = std::make_unique<
+            juce::AudioProcessorValueTreeState::ButtonAttachment>(
+                state, "sourceMute" + slot, row.mute);
+        row.gainAttachment = std::make_unique<ExtendedSliderAttachment>(
+            row.gain, *state.getParameter("sourceGain" + slot),
+            *state.getParameter("sourceBoost" + slot));
+        row.offsetAttachment = std::make_unique<ExtendedSliderAttachment>(
+            row.offset, *state.getParameter("sourceOffset" + slot),
+            *state.getParameter("sourceOffsetExtra" + slot));
         row.selector.onChange = [this, index] {
             applySelection(index);
         };
@@ -942,11 +1069,14 @@ void DPWIMAudioProcessorEditor::resized()
         inner.removeFromBottom(4);
         auto titleRow = inner.removeFromTop(32);
         row.title.setFont(juce::Font(
-            compactSources ? 17.0f : 19.0f, juce::Font::bold));
+            compactSources ? 15.0f : 18.0f, juce::Font::bold));
         row.advanced.setBounds(
-            titleRow.removeFromRight(compactSources ? 42 : 46)
+            titleRow.removeFromRight(compactSources ? 38 : 44)
                 .reduced(0, 3));
-        titleRow.removeFromRight(compactSources ? 2 : 4);
+        titleRow.removeFromRight(3);
+        row.mute.setBounds(titleRow.removeFromRight(compactSources ? 26 : 28)
+                               .reduced(0, 3));
+        titleRow.removeFromRight(3);
         row.title.setBounds(titleRow);
         row.applicationLabel.setBounds(inner.removeFromTop(20));
         row.selector.setBounds(
@@ -997,52 +1127,68 @@ void DPWIMAudioProcessorEditor::resized()
 void DPWIMAudioProcessorEditor::refreshProcesses()
 {
     processes_ = processor_.enumerateProcesses();
-    for (int rowIndex = 0; rowIndex < static_cast<int>(rows_.size());
-         ++rowIndex) {
-        auto& selector =
-            rows_[static_cast<std::size_t>(rowIndex)].selector;
-        const auto snapshot = processor_.sourceSnapshot(rowIndex);
-        auto& row = rows_[static_cast<std::size_t>(rowIndex)];
-        row.selectedIcon.setImage({});
-        selector.clear(juce::dontSendNotification);
-        selector.addItem("Select source", 1);
-        selector.addItem("Desktop (exclude host)", 2);
-        int selectedId = snapshot.mode
-                                 == DPWIMAudioProcessor::SourceMode::Desktop
-                             ? 2
-                             : 1;
-        for (std::size_t index = 0; index < processes_.size(); ++index) {
-            const int itemId = 100 + static_cast<int>(index);
-            juce::String display(
-                processes_[index].displayName.c_str());
-            const auto duplicateCount = std::count_if(
-                processes_.begin(), processes_.end(),
-                [&process = processes_[index]](
-                    const dpwim::ProcessInfo& candidate) {
-                    return candidate.displayName
-                        == process.displayName;
-                });
-            if (duplicateCount > 1)
-                display += " [" + juce::String(processes_[index].pid)
-                    + "]";
-            selector.addItem(display, itemId);
-            if (snapshot.mode
-                    == DPWIMAudioProcessor::SourceMode::Application
-                && snapshot.pid == processes_[index].pid) {
-                selectedId = itemId;
-                const auto& path = processes_[index].path;
-                if (!path.empty()) {
-                    row.selectedIcon.setImage(
-                        juce::detail::WindowingHelpers::
-                            createIconForFile(
-                                juce::File(
-                                    juce::String(path.c_str()))));
-                }
-            }
+    for (int index = 0; index < static_cast<int>(rows_.size()); ++index)
+        refreshSelection(rows_[static_cast<std::size_t>(index)],
+                         processor_.sourceSnapshot(index));
+}
+
+void DPWIMAudioProcessorEditor::refreshSelection(
+    SourceStrip& row, const DPWIMAudioProcessor::SourceSnapshot& snapshot)
+{
+    using Mode = DPWIMAudioProcessor::SourceMode;
+    auto& selector = row.selector;
+    selector.clear(juce::dontSendNotification);
+    selector.addItem("Select source", 1);
+    selector.addItem("Desktop (exclude host)", 2);
+    int selectedId = snapshot.mode == Mode::Desktop ? 2 : 1;
+    const bool isApp = snapshot.mode == Mode::Application;
+    juce::String iconPath;
+    for (std::size_t index = 0; index < processes_.size(); ++index) {
+        const auto& process = processes_[index];
+        const int itemId = 100 + static_cast<int>(index);
+        if (isApp && snapshot.pid == process.pid
+            && snapshot.executable.equalsIgnoreCase(juce::String(process.executable.c_str()))
+            && (snapshot.path.isEmpty()
+                || snapshot.path.equalsIgnoreCase(juce::String(process.path.c_str())))) {
+            iconPath = juce::String(process.path.c_str());
+            selectedId = itemId;
         }
-        selector.setSelectedId(
-            selectedId, juce::dontSendNotification);
+        // ProcessCatalog sorts by display name.
+        juce::String display(process.displayName.c_str());
+        const auto sameName = [&](std::size_t other) {
+            return display.equalsIgnoreCase(juce::String(processes_[other].displayName.c_str()));
+        };
+        if ((index > 0 && sameName(index - 1))
+            || (index + 1 < processes_.size() && sameName(index + 1)))
+            display += " [" + juce::String(process.pid) + "]";
+        selector.addItem(display, itemId);
     }
+
+    if (isApp && selectedId == 1 && snapshot.executable.isNotEmpty()) {
+        // Keep the chosen name even before launch or after a PID change.
+        auto display = snapshot.executable;
+        if (display.endsWithIgnoreCase(".exe") && display.length() > 4)
+            display = display.dropLastCharacters(4);
+        selectedId = 3;
+        selector.addItem(display, selectedId);
+        selector.setItemEnabled(selectedId, false);
+    }
+    selector.setSelectedId(selectedId, juce::dontSendNotification);
+    if (isApp && snapshot.pid != 0 && iconPath.isEmpty())
+        iconPath = snapshot.path;
+    if (row.iconPath != iconPath) {
+        row.iconPath = iconPath;
+        row.selectedIcon.setImage(iconPath.isEmpty() ? juce::Image{}
+            : juce::detail::WindowingHelpers::createIconForFile(juce::File(iconPath)));
+    }
+    const auto tip = snapshot.waiting
+        ? "Waiting for " + snapshot.executable
+            + ". Reconnects automatically when one matching app is found. "
+              "If several are open, refresh apps and select one."
+        : isApp ? snapshot.executable : juce::String{};
+    selector.setTooltip(tip);
+    row.status.setTooltip(tip);
+    row.displayedSource = snapshot;
 }
 
 void DPWIMAudioProcessorEditor::applySelection(int row)
@@ -1064,11 +1210,10 @@ void DPWIMAudioProcessorEditor::applySelection(int row)
             processor_.setSource(
                 row, DPWIMAudioProcessor::SourceMode::Application,
                 processes_[index].pid,
-                juce::String(
-                    processes_[index].executable.c_str()));
+                juce::String(processes_[index].executable.c_str()),
+                juce::String(processes_[index].path.c_str()));
         }
     }
-    refreshProcesses();
     refreshControlStateNow();
 }
 
@@ -1157,6 +1302,8 @@ void DPWIMAudioProcessorEditor::timerCallback()
     for (int index = 0;
          index < static_cast<int>(rows_.size()); ++index) {
         auto& row = rows_[static_cast<std::size_t>(index)];
+        if (row.mute.getToggleState())
+            continue;
         row.meter.setLevels(
             levels.sources[static_cast<std::size_t>(index)][0],
             levels.sources[static_cast<std::size_t>(index)][1]);
@@ -1217,10 +1364,16 @@ void DPWIMAudioProcessorEditor::timerCallback()
          index < static_cast<int>(rows_.size()); ++index) {
         auto& row = rows_[static_cast<std::size_t>(index)];
         const auto snapshot = processor_.sourceSnapshot(index);
+        const auto& displayed = row.displayedSource;
+        if (displayed.mode != snapshot.mode || displayed.pid != snapshot.pid
+            || displayed.executable != snapshot.executable
+            || displayed.path != snapshot.path || displayed.waiting != snapshot.waiting)
+            refreshSelection(row, snapshot);
         const bool hasSource =
             snapshot.mode != DPWIMAudioProcessor::SourceMode::Off;
         const bool enabled = hasSource && snapshot.enabled;
-        row.meter.setEnabled(enabled && !bypassed);
+        row.mute.setEnabled(enabled);
+        row.meter.setEnabled(enabled && !snapshot.muted && !bypassed);
         row.active = enabled && snapshot.running;
         row.advanced.setEnabled(hasSource);
         row.power.setEnabled(hasSource);
@@ -1234,10 +1387,12 @@ void DPWIMAudioProcessorEditor::timerCallback()
         row.offset.setEnabled(enabled);
         row.status.setColour(
             juce::Label::textColourId,
-            juce::Colour(snapshot.running ? accent : disabled));
+            juce::Colour(snapshot.waiting ? updateAccent
+                                        : snapshot.running ? accent : disabled));
         row.status.setText(
             !hasSource ? "No source"
                 : !enabled ? "Disabled"
+                : snapshot.waiting ? "Waiting"
                 : snapshot.running ? "Capturing"
                                    : snapshot.status,
             juce::dontSendNotification);

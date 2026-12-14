@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cwctype>
 #include <iostream>
@@ -120,6 +121,129 @@ bool validateLatencyUi(juce::AudioProcessorEditor& editor,
         && sampleRate->getBounds().getCentreX()
             < editor.getWidth() / 2
         && !summary->getBounds().intersects(refresh->getBounds());
+}
+
+bool validateSourceControl(juce::AudioProcessorEditor& editor,
+                           DPWIMAudioProcessor& processor,
+                           int index, bool offset, bool showRanges)
+{
+    const auto slot = juce::String(index);
+    const auto controlId = (offset ? "sourceSyncOffset" : "sourceGain") + slot;
+    const auto baseId = (offset ? "sourceOffset" : "sourceGain") + slot;
+    const auto extraId = (offset ? "sourceOffsetExtra" : "sourceBoost") + slot;
+    auto* slider = dynamic_cast<juce::Slider*>(editor.findChildWithID(controlId));
+    auto* base = processor.parameters().getRawParameterValue(baseId);
+    auto* extra = processor.parameters().getRawParameterValue(extraId);
+    const double low = offset ? -500.0 : -60.0;
+    const double high = offset ? 500.0 : 24.0;
+    const auto nearValue = [](double a, double b) { return std::abs(a - b) < 0.001; };
+    if (!slider || !base || !extra
+        || !nearValue(slider->getMinimum(), low)
+        || !nearValue(slider->getMaximum(), high)
+        || !nearValue(slider->getInterval(), 0.1)
+        || !nearValue(slider->getValueFromText(offset ? "-499.9 ms" : "+23.9 dB"),
+                      offset ? -499.9 : 23.9)
+        || slider->getTextFromValue(high) != (offset ? "500.0 ms" : "24.0 dB")
+        || !slider->isDoubleClickReturnEnabled()
+        || !nearValue(slider->getDoubleClickReturnValue(), 0.0))
+        return false;
+
+    const float originalBase = base->load();
+    const float originalExtra = extra->load();
+    const auto matches = [&](double primary, double extension) {
+        return nearValue(slider->getValue(), primary + extension)
+            && nearValue(base->load(), primary)
+            && nearValue(extra->load(), extension);
+    };
+    const auto edit = [&](double value) {
+        slider->setValue(value, juce::sendNotificationSync);
+        const double primary = offset ? juce::jlimit(-200.0, 200.0, value)
+                                      : std::min(12.0, value);
+        return matches(primary, value - primary);
+    };
+    const double boundary = offset ? 200.0 : 12.0;
+    if (!matches(originalBase, originalExtra)
+        || !edit(boundary) || !edit(boundary + 0.1) || !edit(high)
+        || !edit(boundary - 0.1) || !edit(low)
+        || (offset && (!edit(-200.1) || !edit(-200.0) || !edit(-199.9)))
+        || !edit(high) || !edit(slider->getDoubleClickReturnValue()))
+        return false;
+
+    // Host automation may supply any valid pair. Reading it must not rewrite it.
+    const float hostBase = offset ? -175.0f : 10.0f;
+    const float hostExtra = offset ? -100.5f : 5.5f;
+    setParameter(processor, baseId, hostBase);
+    if (!matches(hostBase, 0.0))
+        return false;
+    setParameter(processor, extraId, hostExtra);
+    if (!matches(hostBase, hostExtra))
+        return false;
+    if (showRanges)
+        return edit(offset && index % 2 == 0 ? low : high);
+    setParameter(processor, extraId, originalExtra);
+    setParameter(processor, baseId, originalBase);
+    return matches(originalBase, originalExtra);
+}
+
+bool validateSourceStrip(juce::AudioProcessorEditor& editor,
+                         DPWIMAudioProcessor& processor, int index,
+                         bool showMuted)
+{
+    const auto slot = juce::String(index);
+    auto* mute = dynamic_cast<juce::TextButton*>(
+        editor.findChildWithID("sourceMute" + slot));
+    auto* title = dynamic_cast<juce::Label*>(
+        editor.findChildWithID("sourceTitle" + slot));
+    auto* advanced = editor.findChildWithID("sourceAdvanced" + slot);
+    auto* selector = dynamic_cast<juce::ComboBox*>(
+        editor.findChildWithID("sourceSelector" + slot));
+    auto* status = dynamic_cast<juce::Label*>(
+        editor.findChildWithID("sourceStatus" + slot));
+    auto* meter = editor.findChildWithID("sourceLevelMeter" + slot);
+    const auto source = processor.sourceSnapshot(index);
+    const bool muted = showMuted && index == 0;
+    if (!mute || !title || !advanced || !selector || !status || !meter
+        || mute->getTitle() != "Mute Source " + juce::String(index + 1)
+        || !mute->getTooltip().contains("Capture stays live")
+        || !mute->getTooltip().contains("latency")
+        || mute->getButtonText() != "M"
+        || mute->getToggleState() != muted || source.muted != muted
+        || mute->isEnabled() != source.enabled
+        || mute->findColour(juce::TextButton::textColourOnId) != juce::Colour(0xffffa726)
+        || mute->getWidth() < 24 || mute->getHeight() < 24
+        || title->getFont().getStringWidthFloat(title->getText())
+                * title->getMinimumHorizontalScale() > title->getWidth()
+        || title->getRight() > mute->getX() || mute->getRight() > advanced->getX()
+        || !editor.getLocalBounds().contains(mute->getBounds())
+        || (muted && meter->isEnabled()))
+        return false;
+
+    if (showMuted && (index == 0 || index == 3)
+        && (!source.waiting || selector->getText() != (index == 0 ? "Player" : "Radio")
+            || status->getText() != "Waiting"
+            || !status->getTooltip().contains(source.executable)
+            || selector->getTooltip() != status->getTooltip()))
+        return false;
+    if (showMuted && index == 1 && status->getText() != "No source")
+        return false;
+    if (showMuted && index == 2
+        && (selector->getText() != "Chat" || status->getText() != "Disabled"))
+        return false;
+    if (source.running && !source.waiting && status->getText() != "Capturing")
+        return false;
+    if (source.mode != DPWIMAudioProcessor::SourceMode::Off
+        && !source.enabled && status->getText() != "Disabled")
+        return false;
+
+    // Exercise editor -> processor and host -> editor independently.
+    const int latency = processor.getLatencySamples();
+    mute->setToggleState(!muted, juce::sendNotificationSync);
+    const auto toggled = processor.sourceSnapshot(index);
+    if (toggled.muted == muted || toggled.enabled != source.enabled
+        || toggled.pid != source.pid || processor.getLatencySamples() != latency)
+        return false;
+    setParameter(processor, "sourceMute" + slot, muted ? 1.0f : 0.0f);
+    return mute->getToggleState() == muted;
 }
 
 bool validateBranding(juce::AudioProcessorEditor& editor)
@@ -258,13 +382,18 @@ void primeLevelMetersForPreview(
         {0.72f, 0.48f},
         {0.31f, 0.22f},
     }};
-    for (std::size_t index = 0; index < previewLevels.size(); ++index)
+    for (std::size_t index = 0; index < previewLevels.size(); ++index) {
+        auto* mute = dynamic_cast<juce::TextButton*>(editor.findChildWithID(
+            "sourceMute" + juce::String(static_cast<int>(index))));
+        if (mute && mute->getToggleState())
+            continue;
         if (auto* meter = dynamic_cast<DPWIMLevelMeter*>(
                 editor.findChildWithID(
                     "sourceLevelMeter"
                     + juce::String(static_cast<int>(index)))))
             meter->setLevels(
                 previewLevels[index][0], previewLevels[index][1]);
+    }
 }
 
 bool validateFooter(
@@ -312,7 +441,7 @@ int main(int argc, char* argv[])
     if (argc != 2 && argc != 3 && argc != 4 && argc != 5) {
         std::cerr
             << "usage: dpwim-editor-snapshot <output.png> "
-               "[width height] [advanced|update]\n";
+               "[width height] [advanced|update|bypass|ranges|muted]\n";
         return 2;
     }
     const bool customSize = argc == 4 || argc == 5;
@@ -323,6 +452,8 @@ int main(int argc, char* argv[])
         mode == "advanced";
     const bool showUpdate = mode == "update";
     const bool showBypass = mode == "bypass";
+    const bool showRanges = mode == "ranges";
+    const bool showMuted = mode == "muted";
     const int width = customSize
         ? juce::jlimit(840, 1280, std::atoi(argv[2]))
         : 1000;
@@ -332,8 +463,10 @@ int main(int argc, char* argv[])
 
     juce::ScopedJuceInitialiser_GUI initialiseJuce;
     DPWIMAudioProcessor processor;
-    const auto selected =
-        choosePreviewProcesses(processor.enumerateProcesses());
+    // No running process is selected for this fixture. Invalid Windows path
+    // characters keep it separate even from real apps with matching names.
+    const auto selected = showMuted ? std::vector<dpwim::ProcessInfo>{}
+                                    : choosePreviewProcesses(processor.enumerateProcesses());
     const std::array<float, 3> gains{-6.0f, -12.0f, 3.0f};
     const std::array<float, 3> offsets{15.0f, -25.0f, 8.0f};
 
@@ -345,7 +478,8 @@ int main(int argc, char* argv[])
             selected[static_cast<std::size_t>(index)].pid,
             juce::String(
                 selected[static_cast<std::size_t>(index)]
-                    .executable.c_str()));
+                    .executable.c_str()),
+            juce::String(selected[static_cast<std::size_t>(index)].path.c_str()));
         setParameter(processor,
                      "sourceGain" + juce::String(index),
                      gains[static_cast<std::size_t>(index)]);
@@ -355,6 +489,13 @@ int main(int argc, char* argv[])
     }
     if (selected.size() >= 3)
         processor.setSourceEnabled(2, false);
+    if (showMuted) {
+        processor.setSource(0, DPWIMAudioProcessor::SourceMode::Application,
+                            0, "Player.exe", "C:\\<DPWIM-preview>\\Player.exe");
+        processor.setSource(2, DPWIMAudioProcessor::SourceMode::Application,
+                            0, "Chat.exe", "C:\\<DPWIM-preview>\\Chat.exe");
+        processor.setSourceEnabled(2, false);
+    }
     if (showBypass)
         setParameter(processor, "bypass", 1.0f);
 
@@ -363,8 +504,37 @@ int main(int argc, char* argv[])
         processor.createEditor());
     editor->setSize(width, height);
     editor->setVisible(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    juce::Timer::callPendingTimersSynchronously();
+    if (showMuted) {
+        // Change selection with the editor already open, as during preset recall.
+        processor.setSource(3, DPWIMAudioProcessor::SourceMode::Application,
+                            0, "Radio.exe", "C:\\<DPWIM-preview>\\Radio.exe");
+        setParameter(processor, "sourceMute0", 1.0f);
+    }
+    for (int index = 0; index < DPWIMAudioProcessor::kSourceSlots; ++index) {
+        for (const bool offset : {false, true}) {
+            if (!validateSourceControl(*editor, processor, index, offset, showRanges)) {
+                std::cerr << "Source " << index + 1
+                          << (offset ? " offset" : " gain")
+                          << " UI range contract failed\n";
+                editor.reset();
+                processor.releaseResources();
+                return 1;
+            }
+        }
+    }
+    // The footer is refreshed every twelfth meter tick.
+    for (int tick = 0; tick < 25; ++tick) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        juce::Timer::callPendingTimersSynchronously();
+    }
+    for (int index = 0; index < DPWIMAudioProcessor::kSourceSlots; ++index) {
+        if (!validateSourceStrip(*editor, processor, index, showMuted)) {
+            std::cerr << "Source " << index + 1 << " mute / selector UI contract failed\n";
+            editor.reset();
+            processor.releaseResources();
+            return 1;
+        }
+    }
     if (!validateLatencyUi(*editor, processor)) {
         std::cerr << "Latency UI contract failed\n";
         editor.reset();
@@ -409,7 +579,8 @@ int main(int argc, char* argv[])
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         juce::Timer::callPendingTimersSynchronously();
     }
-    primeLevelMetersForPreview(*editor, showBypass);
+    if (!showMuted)
+        primeLevelMetersForPreview(*editor, showBypass);
 
     const auto snapshot = editor->createComponentSnapshot(
         editor->getLocalBounds(), true, 1.0f);

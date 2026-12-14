@@ -9,9 +9,7 @@
 #include <wrl/client.h>
 #include <wrl/implements.h>
 
-#include <algorithm>
-#include <chrono>
-#include <vector>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::FtmBase;
@@ -83,11 +81,16 @@ WAVEFORMATEXTENSIBLE makeFloatStereoFormat(std::uint32_t sampleRate)
 
 } // namespace
 
-ProcessLoopbackCapture::ProcessLoopbackCapture() = default;
+ProcessLoopbackCapture::ProcessLoopbackCapture()
+    : stopEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+{
+}
 
 ProcessLoopbackCapture::~ProcessLoopbackCapture()
 {
     stop();
+    if (stopEvent_ != nullptr)
+        CloseHandle(stopEvent_);
 }
 
 bool ProcessLoopbackCapture::packetHasDiscontinuity(
@@ -102,9 +105,10 @@ bool ProcessLoopbackCapture::start(std::uint32_t targetPid,
                                    AudioCallback callback)
 {
     stop();
-    if (targetPid == 0 || sampleRate < 8000 || !callback)
+    if (targetPid == 0 || sampleRate < 8000 || !callback || !stopEvent_)
         return false;
 
+    ResetEvent(stopEvent_);
     callback_ = std::move(callback);
     stopRequested_.store(false, std::memory_order_release);
     setStatus("Starting");
@@ -115,9 +119,64 @@ bool ProcessLoopbackCapture::start(std::uint32_t targetPid,
     return true;
 }
 
+bool ProcessLoopbackCapture::startApplication(ProcessInfo target, std::uint32_t sampleRate,
+                                              AudioCallback audio, TargetCallback onTarget)
+{
+    stop();
+    if (target.executable.empty() || sampleRate < 8000 || !audio || !onTarget || !stopEvent_)
+        return false;
+
+    ResetEvent(stopEvent_);
+    callback_ = std::move(audio);
+    stopRequested_.store(false, std::memory_order_release);
+    setStatus("Starting");
+    worker_ = std::thread(&ProcessLoopbackCapture::followApplication, this,
+                          std::move(target), sampleRate, std::move(onTarget));
+    return true;
+}
+
+void ProcessLoopbackCapture::followApplication(ProcessInfo target, std::uint32_t sampleRate,
+                                               const TargetCallback& onTarget)
+{
+    // One writer per slot, including across restarts. No polling on the audio
+    // or editor threads and no periodic process scans while a target is alive.
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        const auto match = ProcessCatalog::resolve(
+            ProcessCatalog::enumerate(target.executable), target);
+        target.pid = 0;
+        HANDLE process = match.pid == 0 ? nullptr : OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, match.pid);
+        const bool verified = process && ProcessCatalog::matchesImage(process, match.path)
+            && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        if (verified && !stopRequested_.load(std::memory_order_acquire)) {
+            target.path = match.path;
+            onTarget(match);
+            setStatus("Starting");
+            workerMain(match.pid, true, sampleRate, process);
+        }
+        const bool exited = !verified || WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        if (process)
+            CloseHandle(process);
+        if (stopRequested_.load(std::memory_order_acquire))
+            break;
+        if (exited)
+            setStatus("Waiting for app");
+        else {
+            // An activation/device error isn't an app restart. Keep the
+            // verified selection while retrying, including multi-instance apps.
+            target.pid = match.pid;
+        }
+        onTarget(target);
+        if (WaitForSingleObject(stopEvent_, exited ? 1000 : 3000) != WAIT_TIMEOUT)
+            break;
+    }
+}
+
 void ProcessLoopbackCapture::stop() noexcept
 {
     stopRequested_.store(true, std::memory_order_release);
+    if (stopEvent_)
+        SetEvent(stopEvent_);
     if (worker_.joinable())
         worker_.join();
     running_.store(false, std::memory_order_release);
@@ -139,24 +198,24 @@ void ProcessLoopbackCapture::setStatus(std::string value)
 
 void ProcessLoopbackCapture::workerMain(std::uint32_t targetPid,
                                         bool includeProcessTree,
-                                        std::uint32_t sampleRate)
+                                        std::uint32_t sampleRate, void* process)
 {
     const HRESULT comResult =
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool uninitialize =
-        SUCCEEDED(comResult);
     if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {
         setStatus("COM initialization failed");
         return;
     }
+    // Release the stream, activation operation and handler before COM
+    // teardown on each iteration, including early returns.
+    struct ComScope {
+        bool acquired;
+        ~ComScope() { if (acquired) CoUninitialize(); }
+    } comScope{SUCCEEDED(comResult)};
 
-    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE sampleEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (stopEvent == nullptr || sampleEvent == nullptr) {
-        if (stopEvent) CloseHandle(stopEvent);
-        if (sampleEvent) CloseHandle(sampleEvent);
+    if (sampleEvent == nullptr) {
         setStatus("Event creation failed");
-        if (uninitialize) CoUninitialize();
         return;
     }
 
@@ -181,17 +240,14 @@ void ProcessLoopbackCapture::workerMain(std::uint32_t targetPid,
         VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         __uuidof(IAudioClient), &parameters, handler.Get(), &operation);
 
-    if (SUCCEEDED(result)) {
-        while (!stopRequested_.load(std::memory_order_acquire)) {
-            const DWORD wait = WaitForSingleObject(handler->event(), 50);
-            if (wait == WAIT_OBJECT_0)
-                break;
-        }
-        if (stopRequested_.load(std::memory_order_acquire))
-            result = E_ABORT;
-        else
-            result = handler->result();
-    }
+    // Stop and process exit take priority even if packets keep arriving.
+    HANDLE waits[] = {stopEvent_, process, handler->event()};
+    const DWORD count = process ? 3 : 2;
+    waits[count - 1] = handler->event();
+    const DWORD ready = WAIT_OBJECT_0 + count - 1;
+    if (SUCCEEDED(result))
+        result = WaitForMultipleObjects(count, waits, FALSE, 10000) == ready
+            ? handler->result() : E_ABORT;
 
     ComPtr<IAudioClient> audioClient;
     ComPtr<IAudioCaptureClient> captureClient;
@@ -219,16 +275,19 @@ void ProcessLoopbackCapture::workerMain(std::uint32_t targetPid,
     } else {
         running_.store(true, std::memory_order_release);
         setStatus("Capturing");
-        std::vector<float> silence;
-        HANDLE waits[2] = {sampleEvent, stopEvent};
+        waits[count - 1] = sampleEvent;
 
         while (!stopRequested_.load(std::memory_order_acquire)) {
-            const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 100);
-            if (wait != WAIT_OBJECT_0)
+            const DWORD wait = WaitForMultipleObjects(count, waits, FALSE, 1000);
+            if (wait == WAIT_TIMEOUT)
                 continue;
+            if (wait != ready)
+                break;
 
             UINT32 packetFrames = 0;
-            while (SUCCEEDED(captureClient->GetNextPacketSize(&packetFrames))
+            while (!stopRequested_.load(std::memory_order_acquire)
+                   && (!process || WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+                   && SUCCEEDED(result = captureClient->GetNextPacketSize(&packetFrames))
                    && packetFrames > 0) {
                 BYTE* bytes = nullptr;
                 DWORD flags = 0;
@@ -250,16 +309,20 @@ void ProcessLoopbackCapture::workerMain(std::uint32_t targetPid,
                 callback_(silent ? nullptr
                                  : reinterpret_cast<const float*>(bytes),
                           frames, 2, silent, discontinuity);
-                captureClient->ReleaseBuffer(frames);
+                result = captureClient->ReleaseBuffer(frames);
+                if (FAILED(result))
+                    break;
+            }
+            if (FAILED(result)) {
+                setStatus("Capture interrupted");
+                break;
             }
         }
         audioClient->Stop();
     }
 
     running_.store(false, std::memory_order_release);
-    if (stopEvent) CloseHandle(stopEvent);
-    if (sampleEvent) CloseHandle(sampleEvent);
-    if (uninitialize) CoUninitialize();
+    CloseHandle(sampleEvent);
 }
 
 } // namespace dpwim

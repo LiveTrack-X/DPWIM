@@ -1,0 +1,2 @@
+ce66e9d1ae00ae4d85de7d1ea936a3cb5de2e32e8ee68646104dc57c8c38a109  DPWIM-v0.3.5-Windows-x64-VST2.zip
+cb5fed600f30de0d23baf32fe388b8bd37e403af2bc1c31a7f2ba841bb1691f4  DPWIM-v0.3.5-Windows-x64-VST3.zip
